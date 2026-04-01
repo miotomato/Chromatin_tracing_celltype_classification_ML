@@ -1,18 +1,20 @@
 #!/usr/bin/env python3
-"""Plot pairwise subclass learning curves from an edge feature matrix."""
+"""Plot pairwise subclass learning curves for top-performing random forest comparisons."""
 
 from __future__ import annotations
 
 import argparse
-import itertools
 import os
+import re
 from pathlib import Path
 from tempfile import mkdtemp
 
 import numpy as np
 import pandas as pd
+from scipy import sparse
 from sklearn.ensemble import RandomForestClassifier
-from sklearn.model_selection import StratifiedKFold, learning_curve
+from sklearn.metrics import f1_score, make_scorer
+from sklearn.model_selection import StratifiedKFold, cross_validate
 
 
 if "MPLCONFIGDIR" not in os.environ:
@@ -24,173 +26,179 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
 
-META_COLUMNS = {"cell_label", "cluster_subclass", "cluster_class", "neuron_identity"}
+def sanitize_label(value: str) -> str:
+    return re.sub(r"[^A-Za-z0-9._-]+", "_", value).strip("_")
 
 
-def augment_binary_rows(
-    class_df: pd.DataFrame,
-    target_size: int,
-    feature_columns: list[str],
-    rng: np.random.Generator,
-    flip_probability: float,
-) -> pd.DataFrame:
-    rows = []
-    source = class_df.reset_index(drop=True)
-    for _ in range(target_size):
-        base = source.iloc[int(rng.integers(0, len(source)))].copy()
-        features = base[feature_columns].to_numpy(dtype=int, copy=True)
-        flips = rng.random(len(feature_columns)) < flip_probability
-        base.loc[feature_columns] = np.where(flips, 1 - features, features)
-        rows.append(base)
-    return pd.DataFrame(rows)
-
-
-def prepare_pairwise_dataset(
-    edge_matrix: pd.DataFrame,
+def prepare_balanced_pairwise_subset(
+    sample_metadata: pd.DataFrame,
     subclass_a: str,
     subclass_b: str,
-    feature_columns: list[str],
-    n_splits: int,
     seed: int,
-    allow_augmentation: bool,
-    flip_probability: float,
-) -> tuple[pd.DataFrame, str]:
-    # Build one balanced two-class dataset for a single subclass-vs-subclass comparison.
-    pair_df = edge_matrix[edge_matrix["cluster_subclass"].isin([subclass_a, subclass_b])].copy()
+) -> tuple[np.ndarray, np.ndarray]:
+    pair_df = sample_metadata[sample_metadata["cluster_subclass"].isin([subclass_a, subclass_b])].copy()
     a_df = pair_df[pair_df["cluster_subclass"] == subclass_a].copy()
     b_df = pair_df[pair_df["cluster_subclass"] == subclass_b].copy()
-    min_class_size = min(len(a_df), len(b_df))
+    target_size = min(len(a_df), len(b_df))
+    a_selected = a_df.sample(n=target_size, random_state=seed, replace=False)
+    b_selected = b_df.sample(n=target_size, random_state=seed, replace=False)
+    selected = pd.concat([a_selected, b_selected], ignore_index=True)
+    return selected["sample_index"].to_numpy(dtype=int), selected["cluster_subclass"].to_numpy()
 
-    if min_class_size >= n_splits:
-        target_size = min_class_size
-        a_balanced = a_df.sample(n=target_size, random_state=seed, replace=False)
-        b_balanced = b_df.sample(n=target_size, random_state=seed, replace=False)
-        return pd.concat([a_balanced, b_balanced], ignore_index=True), "real_balanced"
 
-    if not allow_augmentation:
-        raise ValueError(
-            f"Not enough cells for {n_splits}-fold CV: {subclass_a} has {len(a_df)}, "
-            f"{subclass_b} has {len(b_df)}. Use --allow-augmentation only for workflow inspection."
+def choose_downsample_sizes(samples_per_class: int, requested_sizes: list[int], n_splits: int) -> list[int]:
+    valid_sizes = sorted({size for size in requested_sizes if n_splits <= size <= samples_per_class})
+    if samples_per_class not in valid_sizes:
+        valid_sizes.append(samples_per_class)
+    return valid_sizes
+
+
+def load_top_pairs(results_path: Path, top_n: int) -> pd.DataFrame:
+    results_df = pd.read_csv(results_path, sep="\t")
+    if results_df.empty:
+        raise RuntimeError("Pairwise random forest results are empty.")
+    return results_df.sort_values("mean_accuracy", ascending=False).head(top_n).reset_index(drop=True)
+
+
+def evaluate_pair_learning_curve(
+    matrix: sparse.csr_matrix,
+    sample_metadata: pd.DataFrame,
+    subclass_a: str,
+    subclass_b: str,
+    seed: int,
+    n_splits: int,
+    n_estimators: int,
+    downsample_sizes: list[int],
+) -> pd.DataFrame:
+    row_index, y_full = prepare_balanced_pairwise_subset(sample_metadata, subclass_a, subclass_b, seed)
+    x_full = matrix[row_index]
+
+    summary_rows: list[dict[str, object]] = []
+    for size in downsample_sizes:
+        selected_rows: list[int] = []
+        selected_labels: list[str] = []
+        for offset, subclass in enumerate([subclass_a, subclass_b]):
+            subclass_positions = np.where(y_full == subclass)[0]
+            rng = np.random.default_rng(seed + size + offset)
+            chosen_positions = np.sort(rng.choice(subclass_positions, size=size, replace=False))
+            selected_rows.extend(chosen_positions.tolist())
+            selected_labels.extend([subclass] * size)
+
+        x = x_full[selected_rows]
+        y = np.array(selected_labels, dtype=object)
+        cv = StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=seed)
+        model = RandomForestClassifier(n_estimators=n_estimators, random_state=seed, n_jobs=-1)
+        scoring = {
+            subclass_a: make_scorer(f1_score, pos_label=subclass_a, average="binary"),
+            subclass_b: make_scorer(f1_score, pos_label=subclass_b, average="binary"),
+        }
+        scores = cross_validate(model, x, y, cv=cv, scoring=scoring, n_jobs=1)
+
+        summary_rows.append(
+            {
+                "subclass_a": subclass_a,
+                "subclass_b": subclass_b,
+                "samples_per_class": size,
+                f"{subclass_a}_f1_mean": float(scores[f"test_{subclass_a}"].mean()),
+                f"{subclass_a}_f1_std": float(scores[f"test_{subclass_a}"].std()),
+                f"{subclass_b}_f1_mean": float(scores[f"test_{subclass_b}"].mean()),
+                f"{subclass_b}_f1_std": float(scores[f"test_{subclass_b}"].std()),
+            }
         )
+    return pd.DataFrame(summary_rows)
 
-    # This fallback is only for workflow inspection when real sample counts are too small.
-    rng = np.random.default_rng(seed)
-    target_size = max(n_splits, min_class_size)
-    a_balanced = augment_binary_rows(a_df, target_size, feature_columns, rng, flip_probability)
-    b_balanced = augment_binary_rows(b_df, target_size, feature_columns, rng, flip_probability)
-    return pd.concat([a_balanced, b_balanced], ignore_index=True), "augmented_fallback"
+
+def plot_pair_curve(pair_curve_df: pd.DataFrame, subclass_a: str, subclass_b: str, output_path: Path) -> None:
+    fig, ax = plt.subplots(figsize=(8.0, 5.0))
+    x = pair_curve_df["samples_per_class"].to_numpy(dtype=int)
+    y_a = pair_curve_df[f"{subclass_a}_f1_mean"].to_numpy(dtype=float)
+    y_b = pair_curve_df[f"{subclass_b}_f1_mean"].to_numpy(dtype=float)
+
+    ax.plot(x, y_a, marker="o", color="blue", linewidth=1.6, label=subclass_a)
+    ax.plot(x, y_b, marker="o", color="red", linewidth=1.6, label=subclass_b)
+    ax.set_xlabel("Downsample size (log scale)")
+    ax.set_ylabel("F1 Score")
+    ax.set_xscale("log")
+    ax.set_title(f"Learning curve: {subclass_a} vs {subclass_b}")
+    ax.legend(frameon=True)
+    fig.tight_layout()
+    fig.savefig(output_path, dpi=220, bbox_inches="tight")
+    plt.close(fig)
 
 
 def plot_pairwise_learning_curves(
-    edge_matrix: pd.DataFrame,
+    matrix: sparse.csr_matrix,
+    sample_metadata: pd.DataFrame,
+    results_path: Path,
     output_dir: Path,
+    summary_output: Path,
+    top_n: int,
     n_splits: int,
     seed: int,
-    allow_augmentation: bool,
-    flip_probability: float,
-    train_size_grid: np.ndarray,
-    title_prefix: str,
-) -> pd.DataFrame:
-    feature_columns = [column for column in edge_matrix.columns if column not in META_COLUMNS]
-    subclasses = sorted(edge_matrix["cluster_subclass"].dropna().unique())
+    n_estimators: int,
+    downsample_sizes: list[int],
+) -> None:
     output_dir.mkdir(parents=True, exist_ok=True)
-    summary_rows: list[dict[str, object]] = []
+    all_rows: list[pd.DataFrame] = []
+    top_pairs_df = load_top_pairs(results_path, top_n=top_n)
 
-    for subclass_a, subclass_b in itertools.combinations(subclasses, 2):
-        dataset, dataset_mode = prepare_pairwise_dataset(
-            edge_matrix=edge_matrix,
-            subclass_a=subclass_a,
-            subclass_b=subclass_b,
-            feature_columns=feature_columns,
+    for pair in top_pairs_df.itertuples(index=False):
+        valid_sizes = choose_downsample_sizes(
+            samples_per_class=int(pair.samples_per_class),
+            requested_sizes=downsample_sizes,
             n_splits=n_splits,
+        )
+        pair_curve_df = evaluate_pair_learning_curve(
+            matrix=matrix,
+            sample_metadata=sample_metadata,
+            subclass_a=pair.subclass_a,
+            subclass_b=pair.subclass_b,
             seed=seed,
-            allow_augmentation=allow_augmentation,
-            flip_probability=flip_probability,
+            n_splits=n_splits,
+            n_estimators=n_estimators,
+            downsample_sizes=valid_sizes,
         )
-        x = dataset[feature_columns].to_numpy(dtype=int)
-        y = dataset["cluster_subclass"].to_numpy()
+        output_name = f"learning_curve_{sanitize_label(pair.subclass_a)}_{sanitize_label(pair.subclass_b)}.png"
+        plot_pair_curve(pair_curve_df, pair.subclass_a, pair.subclass_b, output_dir / output_name)
+        all_rows.append(pair_curve_df)
 
-        model = RandomForestClassifier(n_estimators=300, random_state=seed, n_jobs=-1)
-        cv = StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=seed)
-        # learning_curve shows how accuracy changes as the training set size increases.
-        train_sizes, train_scores, test_scores = learning_curve(
-            estimator=model,
-            X=x,
-            y=y,
-            cv=cv,
-            train_sizes=train_size_grid,
-            scoring="accuracy",
-            n_jobs=1,
-            shuffle=True,
-            random_state=seed,
-        )
-
-        train_mean = train_scores.mean(axis=1)
-        train_std = train_scores.std(axis=1)
-        test_mean = test_scores.mean(axis=1)
-        test_std = test_scores.std(axis=1)
-
-        fig, ax = plt.subplots(figsize=(7.5, 5.5))
-        ax.plot(train_sizes, train_mean, marker="o", color="#1f4e79", label="Training accuracy")
-        ax.fill_between(train_sizes, train_mean - train_std, train_mean + train_std, color="#1f4e79", alpha=0.15)
-        ax.plot(train_sizes, test_mean, marker="s", color="#b85c38", label="Cross-validation accuracy")
-        ax.fill_between(train_sizes, test_mean - test_std, test_mean + test_std, color="#b85c38", alpha=0.18)
-        ax.set_ylim(0.0, 1.05)
-        ax.set_xlabel("Training samples")
-        ax.set_ylabel("Accuracy")
-        ax.set_title(f"{title_prefix}: {subclass_a} vs {subclass_b}")
-        ax.grid(alpha=0.25)
-        ax.legend(frameon=False)
-        fig.tight_layout()
-        fig.savefig(output_dir / f"learning_curve_{subclass_a}_vs_{subclass_b}.png", dpi=220, bbox_inches="tight")
-        plt.close(fig)
-
-        for size, train_acc, test_acc in zip(train_sizes, train_mean, test_mean):
-            summary_rows.append(
-                {
-                    "subclass_a": subclass_a,
-                    "subclass_b": subclass_b,
-                    "dataset_mode": dataset_mode,
-                    "train_size": int(size),
-                    "train_accuracy_mean": float(train_acc),
-                    "cv_accuracy_mean": float(test_acc),
-                }
-            )
-
-    return pd.DataFrame(summary_rows)
+    summary_output.parent.mkdir(parents=True, exist_ok=True)
+    pd.concat(all_rows, ignore_index=True).to_csv(summary_output, sep="\t", index=False)
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Plot pairwise subclass learning curves from an edge feature matrix."
+        description="Plot learning curves for the top-performing pairwise subclass random forest comparisons."
     )
-    parser.add_argument("--edge-matrix", type=Path, required=True)
+    parser.add_argument("--edge-matrix", type=Path, required=True, help="Sparse NPZ matrix from build_edge_feature_matrix.py")
+    parser.add_argument("--sample-metadata", type=Path, required=True)
+    parser.add_argument("--pairwise-results", type=Path, required=True)
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--summary-output", type=Path, required=True)
+    parser.add_argument("--top-n", type=int, default=5)
     parser.add_argument("--n-splits", type=int, default=10)
     parser.add_argument("--seed", type=int, default=7)
-    parser.add_argument("--allow-augmentation", action="store_true")
-    parser.add_argument("--flip-probability", type=float, default=0.02)
-    parser.add_argument("--train-size-grid", type=float, nargs="+", default=[0.1, 0.2, 0.4, 0.6, 0.8, 1.0])
-    parser.add_argument("--title-prefix", type=str, default="Learning Curve")
+    parser.add_argument("--n-estimators", type=int, default=300)
+    parser.add_argument("--downsample-sizes", type=int, nargs="+", default=[20, 30, 50, 100, 200, 500, 1000])
     return parser
 
 
 def main() -> None:
     args = build_parser().parse_args()
-    edge_matrix = pd.read_csv(args.edge_matrix, sep="\t")
-    summary_df = plot_pairwise_learning_curves(
-        edge_matrix=edge_matrix,
+    matrix = sparse.load_npz(args.edge_matrix).tocsr()
+    sample_metadata = pd.read_csv(args.sample_metadata, sep="\t", dtype=str).reset_index(names="sample_index")
+    plot_pairwise_learning_curves(
+        matrix=matrix,
+        sample_metadata=sample_metadata,
+        results_path=args.pairwise_results,
         output_dir=args.output_dir,
+        summary_output=args.summary_output,
+        top_n=args.top_n,
         n_splits=args.n_splits,
         seed=args.seed,
-        allow_augmentation=args.allow_augmentation,
-        flip_probability=args.flip_probability,
-        train_size_grid=np.array(args.train_size_grid),
-        title_prefix=args.title_prefix,
+        n_estimators=args.n_estimators,
+        downsample_sizes=args.downsample_sizes,
     )
-    args.summary_output.parent.mkdir(parents=True, exist_ok=True)
-    summary_df.to_csv(args.summary_output, sep="\t", index=False)
     print(f"Learning curve summary: {args.summary_output}")
 
 

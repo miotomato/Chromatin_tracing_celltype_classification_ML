@@ -1,18 +1,11 @@
 #!/usr/bin/env python3
-"""Run Delaunay tessellation on chromosome-specific completed chromatin traces.
-
-Input:
-- a directory of per-cell folders
-- each per-cell folder contains per-trace `Loci / X / Y / Z` files
-
-Output:
-- a long-format table of retained tessellation edges for the requested chromosome
-"""
+"""Run Delaunay tessellation on chromosome-specific completed chromatin traces."""
 
 from __future__ import annotations
 
 import argparse
 import itertools
+from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
 import numpy as np
@@ -51,51 +44,66 @@ def extract_trace_edges(trace_df: pd.DataFrame, cutoff: float) -> set[tuple[int,
         return set()
 
     edges: set[tuple[int, int]] = set()
+    simplex_pairs = list(itertools.combinations(range(4), 2))
     for simplex in simplices:
         simplex_points = points[simplex]
         simplex_loci = loci[simplex]
-        all_pairs = list(itertools.combinations(range(4), 2))
-        distances = [euclidean_distance(simplex_points[i], simplex_points[j]) for i, j in all_pairs]
-        # Match the original workflow idea by keeping only compact tetrahedra.
+        distances = [euclidean_distance(simplex_points[i], simplex_points[j]) for i, j in simplex_pairs]
+        # Keep only compact tetrahedra so retained edges reflect local chromatin neighborhoods.
         if not all(distance <= cutoff for distance in distances):
             continue
-        for i, j in all_pairs:
+        for i, j in simplex_pairs:
             edges.add(tuple(sorted((int(simplex_loci[i]), int(simplex_loci[j])))))
     return edges
 
 
-def run_delaunay_tessellation(
-    imputed_trace_dir: Path,
-    chromosome: str,
-    cutoff: float,
-) -> pd.DataFrame:
+def process_trace_file(task: tuple[Path, str, float]) -> list[dict[str, object]]:
+    trace_file, chromosome, cutoff = task
+    cell_label = trace_file.parent.name
+    chromatid = trace_file.stem.rsplit("_", 1)[-1]
+    trace_df = pd.read_csv(trace_file, sep="	")
+    trace_edges = extract_trace_edges(trace_df, cutoff=cutoff)
+    rows: list[dict[str, object]] = []
+    for loci_1, loci_2 in sorted(trace_edges):
+        rows.append(
+            {
+                "cell_label": cell_label,
+                "trace_id": trace_file.stem,
+                "chromosome": chromosome,
+                "chromatid": chromatid,
+                "loci_1": loci_1,
+                "loci_2": loci_2,
+                "edge_id": f"{loci_1}__{loci_2}",
+            }
+        )
+    return rows
+
+
+def collect_trace_files(imputed_trace_dir: Path) -> list[Path]:
+    return sorted(
+        trace_file
+        for cell_dir in imputed_trace_dir.iterdir()
+        if cell_dir.is_dir()
+        for trace_file in cell_dir.glob("*.txt")
+    )
+
+
+def run_delaunay_tessellation(imputed_trace_dir: Path, chromosome: str, cutoff: float, workers: int) -> pd.DataFrame:
+    trace_files = collect_trace_files(imputed_trace_dir)
+    tasks = [(trace_file, chromosome, cutoff) for trace_file in trace_files]
     edge_rows: list[dict[str, object]] = []
 
-    for cell_dir in sorted(path for path in imputed_trace_dir.iterdir() if path.is_dir()):
-        cell_label = cell_dir.name
-        for trace_file in sorted(cell_dir.glob("*.txt")):
-            _, _, trace_chromosome, chromatid = parse_trace_id(trace_file)
-            if trace_chromosome != chromosome:
-                continue
-            trace_df = pd.read_csv(trace_file, sep="\t")
-            trace_edges = extract_trace_edges(trace_df, cutoff=cutoff)
-            # Persist edges in long form first; aggregation happens in the next step.
-            for loci_1, loci_2 in sorted(trace_edges):
-                edge_rows.append(
-                    {
-                        "cell_label": cell_label,
-                        "trace_id": trace_file.stem,
-                        "chromosome": trace_chromosome,
-                        "chromatid": chromatid,
-                        "loci_1": loci_1,
-                        "loci_2": loci_2,
-                        "edge_id": f"{loci_1}__{loci_2}",
-                    }
-                )
+    if workers == 1:
+        for task in tasks:
+            edge_rows.extend(process_trace_file(task))
+    else:
+        with ProcessPoolExecutor(max_workers=workers) as executor:
+            for rows in executor.map(process_trace_file, tasks, chunksize=100):
+                edge_rows.extend(rows)
 
     if not edge_rows:
         raise RuntimeError(f"No tessellation edges were generated for chromosome {chromosome}.")
-    return pd.DataFrame(edge_rows).sort_values(["cell_label", "trace_id", "loci_1", "loci_2"]).reset_index(drop=True)
+    return pd.DataFrame(edge_rows).sort_values(["trace_id", "loci_1", "loci_2"]).reset_index(drop=True)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -106,6 +114,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--chromosome", type=str, required=True, help="Chromosome identifier used in Trace_ID, e.g. 1 or X")
     parser.add_argument("--cutoff", type=float, default=12.0, help="Maximum simplex edge length retained after tessellation")
+    parser.add_argument("--workers", type=int, default=1, help="Number of worker processes used to tessellate traces")
     return parser
 
 
@@ -116,8 +125,9 @@ def main() -> None:
         imputed_trace_dir=args.imputed_trace_dir,
         chromosome=args.chromosome,
         cutoff=args.cutoff,
+        workers=args.workers,
     )
-    edge_df.to_csv(args.output, sep="\t", index=False)
+    edge_df.to_csv(args.output, sep="	", index=False)
     print(f"Tessellation edges: {args.output}")
 
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build a binary cell-by-edge feature matrix from tessellation edge tables."""
+"""Build a sparse binary trace-by-edge feature matrix from tessellation edge tables."""
 
 from __future__ import annotations
 
@@ -7,56 +7,90 @@ import argparse
 from pathlib import Path
 
 import pandas as pd
+from scipy import sparse
 
 
-def build_edge_feature_matrix(edge_path: Path, manifest_path: Path) -> pd.DataFrame:
-    edge_df = pd.read_csv(edge_path, sep="\t", dtype=str)
-    manifest_df = pd.read_csv(manifest_path, sep="\t", dtype=str).set_index("cell_label")
-
-    edge_sets: dict[str, set[str]] = {}
-    for cell_label, cell_edges in edge_df.groupby("cell_label"):
-        edge_sets[cell_label] = set(cell_edges["edge_id"].astype(str))
-
-    # Every unique edge observed across all cells becomes one binary feature column.
-    all_edges = sorted({edge_id for cell_edges in edge_sets.values() for edge_id in cell_edges})
-    matrix_rows: list[dict[str, object]] = []
-
-    for cell_label, cell_edges in sorted(edge_sets.items()):
-        row = {edge_id: 0 for edge_id in all_edges}
-        for edge_id in cell_edges:
-            row[edge_id] = 1
-        row["cell_label"] = cell_label
-        if cell_label in manifest_df.index:
-            row["cluster_subclass"] = manifest_df.loc[cell_label, "cluster_subclass"]
-            row["cluster_class"] = manifest_df.loc[cell_label, "cluster_class"]
-            row["neuron_identity"] = manifest_df.loc[cell_label, "neuron_identity"]
+def load_manifest(manifest_path: Path) -> pd.DataFrame:
+    manifest_df = pd.read_csv(manifest_path, dtype=str)
+    if "cell_label" not in manifest_df.columns:
+        if "label" in manifest_df.columns:
+            manifest_df = manifest_df.rename(columns={"label": "cell_label"})
         else:
-            row["cluster_subclass"] = pd.NA
-            row["cluster_class"] = pd.NA
-            row["neuron_identity"] = pd.NA
-        matrix_rows.append(row)
+            raise ValueError("Manifest must contain either 'cell_label' or 'label'.")
+    manifest_df["cell_label"] = manifest_df["cell_label"].astype(str)
+    manifest_df = manifest_df[manifest_df["cell_label"].notna() & (manifest_df["cell_label"] != "nan")].copy()
+    return manifest_df.drop_duplicates(subset=["cell_label"])
 
-    if not matrix_rows:
-        raise RuntimeError("No cells were found in the tessellation edge table.")
-    return pd.DataFrame(matrix_rows).sort_values("cell_label").reset_index(drop=True)
+
+def build_sparse_edge_feature_matrix(edge_path: Path, manifest_path: Path) -> tuple[sparse.csr_matrix, pd.DataFrame, pd.DataFrame]:
+    edge_df = pd.read_csv(edge_path, sep="	", dtype={"cell_label": str, "trace_id": str, "edge_id": str})
+    if edge_df.empty:
+        raise RuntimeError("The tessellation edge table is empty.")
+
+    manifest_df = load_manifest(manifest_path)
+
+    sample_ids = pd.Index(sorted(edge_df["trace_id"].astype(str).unique()), name="trace_id")
+    feature_ids = pd.Index(sorted(edge_df["edge_id"].astype(str).unique()), name="edge_id")
+    sample_to_row = {sample_id: idx for idx, sample_id in enumerate(sample_ids)}
+    feature_to_col = {feature_id: idx for idx, feature_id in enumerate(feature_ids)}
+
+    row_idx = edge_df["trace_id"].map(sample_to_row).to_numpy()
+    col_idx = edge_df["edge_id"].map(feature_to_col).to_numpy()
+    matrix = sparse.coo_matrix(
+        ([1] * len(edge_df), (row_idx, col_idx)),
+        shape=(len(sample_ids), len(feature_ids)),
+        dtype="uint8",
+    ).tocsr()
+    matrix.data[:] = 1
+    matrix.eliminate_zeros()
+
+    trace_metadata = (
+        edge_df[["trace_id", "cell_label", "chromosome", "chromatid"]]
+        .drop_duplicates(subset=["trace_id"])
+        .copy()
+    )
+    sample_metadata = pd.DataFrame({"trace_id": sample_ids}).merge(trace_metadata, on="trace_id", how="left")
+
+    manifest_columns = [
+        column
+        for column in ["cell_label", "Cell_ID", "cluster_subclass", "cluster_class", "Mecp2_genotype", "neuron_identity"]
+        if column in manifest_df.columns
+    ]
+    sample_metadata = sample_metadata.merge(
+        manifest_df[manifest_columns],
+        on="cell_label",
+        how="left",
+    )
+    if "cluster_subclass" in sample_metadata.columns:
+        missing_subclass = sample_metadata["cluster_subclass"].isna().sum()
+        if missing_subclass:
+            raise RuntimeError(f"{missing_subclass} traces could not be assigned to a cell subclass.")
+    feature_table = pd.DataFrame({"edge_id": feature_ids})
+    return matrix, sample_metadata, feature_table
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Build a binary edge feature matrix from tessellation edge calls."
+        description="Build a sparse binary trace-by-edge feature matrix from tessellation edge calls."
     )
     parser.add_argument("--edge-table", type=Path, required=True)
     parser.add_argument("--manifest", type=Path, required=True)
-    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--matrix-output", type=Path, required=True)
+    parser.add_argument("--sample-metadata-output", type=Path, required=True)
+    parser.add_argument("--feature-table-output", type=Path, required=True)
     return parser
 
 
 def main() -> None:
     args = build_parser().parse_args()
-    args.output.parent.mkdir(parents=True, exist_ok=True)
-    edge_matrix = build_edge_feature_matrix(args.edge_table, args.manifest)
-    edge_matrix.to_csv(args.output, sep="\t", index=False)
-    print(f"Edge feature matrix: {args.output}")
+    args.matrix_output.parent.mkdir(parents=True, exist_ok=True)
+    matrix, sample_metadata, feature_table = build_sparse_edge_feature_matrix(args.edge_table, args.manifest)
+    sparse.save_npz(args.matrix_output, matrix)
+    sample_metadata.to_csv(args.sample_metadata_output, sep="	", index=False)
+    feature_table.to_csv(args.feature_table_output, sep="	", index=False)
+    print(f"Sparse edge matrix: {args.matrix_output}")
+    print(f"Sample metadata: {args.sample_metadata_output}")
+    print(f"Feature table: {args.feature_table_output}")
 
 
 if __name__ == "__main__":
